@@ -1,10 +1,11 @@
+
 const axios = require("axios");
 const bot = require("./telegramBot");
 
 let offlineCount = 0;
 let awoaraOnline = true;
 
-// Реальное время Латвии
+// Время Латвии
 function latviaTime() {
     return new Date().toLocaleString("lv-LV", {
         timeZone: "Europe/Riga",
@@ -12,38 +13,57 @@ function latviaTime() {
     });
 }
 
+// Отправка Telegram отдельно от проверки AWOARA
+async function notifyTelegram(message) {
+    try {
+        await bot.sendMessage(
+            process.env.TELEGRAM_CHAT_ID,
+            message
+        );
+        console.log("Telegram notification sent");
+    } catch (e) {
+        console.error("Telegram notification error:", e.message);
+    }
+}
+
 async function checkAwoara() {
 
     try {
-
         const start = Date.now();
 
-        await axios.get(
+        const res = await axios.get(
             "https://en.awoara.com.cn/mer/store/order/smart_order/lst",
             {
                 headers: {
-                    "X-Token": process.env.AWORA_TOKEN
+                    "X-Token": process.env.AWORA_TOKEN,
+                    Accept: "application/json"
                 },
                 params: {
                     page: 1,
                     limit: 1,
                     type: 1
                 },
-                timeout: 5000
+                timeout: 15000
             }
         );
 
+        // Проверяем, что API действительно вернул список заказов
+        if (!Array.isArray(res.data?.data?.list)) {
+            throw new Error("Invalid AWOARA API response");
+        }
+
         const ping = Date.now() - start;
 
-        // Если ранее была авария
+        console.log(`AWOARA ONLINE: ${ping} ms`);
+
+        offlineCount = 0;
+
+        // Если связь восстановилась
         if (!awoaraOnline) {
 
             awoaraOnline = true;
-            offlineCount = 0;
 
-            await bot.sendMessage(
-                process.env.TELEGRAM_CHAT_ID,
-
+            await notifyTelegram(
 `✅ ALB CARWASH
 
 🟢 AWOARA ONLINE
@@ -54,10 +74,7 @@ async function checkAwoara() {
 
 Связь с автомойкой восстановлена.`
             );
-
         }
-
-        offlineCount = 0;
 
     } catch (e) {
 
@@ -68,14 +85,12 @@ async function checkAwoara() {
             e.message
         );
 
-        // Только после двух подряд неудачных проверок
+        // Только после двух неудачных проверок
         if (offlineCount >= 2 && awoaraOnline) {
 
             awoaraOnline = false;
 
-            await bot.sendMessage(
-                process.env.TELEGRAM_CHAT_ID,
-
+            await notifyTelegram(
 `🚨 ALB CARWASH
 
 ❌ AWOARA OFFLINE
@@ -84,15 +99,12 @@ async function checkAwoara() {
 
 Автомойка не отвечает более 2 минут.`
             );
-
         }
-
     }
-
 }
 
 // Первая проверка
 checkAwoara();
 
-// Далее каждую минуту
+// Проверка каждую минуту
 setInterval(checkAwoara, 60000);
