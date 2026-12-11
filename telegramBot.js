@@ -10,16 +10,16 @@ const {
 }=require("./statistics");
 const temperature = require("./temperature");
 
-const bot =
-new TelegramBot(
-
-process.env.TELEGRAM_BOT_TOKEN,
-
-{
-    polling:true
-}
-
+const bot = new TelegramBot(
+    process.env.TELEGRAM_BOT_TOKEN,
+    {
+        polling: process.env.ENABLE_TELEGRAM_POLLING === "true"
+    }
 );
+
+bot.on("polling_error", (error) => {
+    console.error("TELEGRAM POLLING ERROR:", error.message);
+});
 
 bot.setMyCommands([
     { command: "vyruchka", description: "💶 Сегодня / Šodien" },
