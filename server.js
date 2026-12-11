@@ -5,7 +5,6 @@ const fs = require("fs");
 const path = require("path");
 const NIGHT_FILE = path.join(__dirname, "data", "nightQueue.json");
 const { getStatistics } = require("./statistics");
-const bot = require("./telegramBot");
 require("./monitor");
 
 if (!fs.existsSync(path.join(__dirname, "data"))) {
@@ -1039,31 +1038,9 @@ app.post("/login", (req, res) => {
 });
 // ---------- LOGIN ----------
 
-const server = app.listen(process.env.PORT || 3000, () => {
-    console.log("Server started");
+app.listen(process.env.PORT || 3000, () => {
+  console.log("Server started");
 });
-
-// Корректное завершение при перезапуске Render
-async function shutdown(signal) {
-    console.log(`${signal}: stopping Telegram polling...`);
-
-    try {
-        await bot.stopPolling();
-        console.log("Telegram polling stopped");
-    } catch (e) {
-        console.log("Polling stop:", e.message);
-    }
-
-    server.close(() => {
-        console.log("HTTP server stopped");
-        process.exit(0);
-    });
-
-    setTimeout(() => process.exit(1), 10000).unref();
-}
-
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-process.on("SIGINT", () => shutdown("SIGINT"));
 app.use(async (err, req, res, next) => {
 
     console.error(err);
@@ -1128,3 +1105,4 @@ ${stat.lastOrder || "-"}`;
 });
 
 
+require("./telegramBot");
