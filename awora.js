@@ -166,6 +166,16 @@ async function checkOrders(sendTelegram) {
     });
 
 const list = res.data?.data?.list || [];
+
+      console.log("========== AWOARA API CHECK ==========");
+console.log("HTTP STATUS:", res.status);
+console.log("RESPONSE KEYS:", Object.keys(res.data || {}));
+console.log("DATA KEYS:", Object.keys(res.data?.data || {}));
+console.log("LIST IS ARRAY:", Array.isArray(res.data?.data?.list));
+console.log("ORDERS COUNT:", list.length);
+console.log("FIRST ORDER:", JSON.stringify(list[0], null, 2));
+console.log("========== END API CHECK ==========");
+      
 console.log('Orders received:', list.length);
 console.log('Last order:', lastOrder);
 if (!list.length) return;
