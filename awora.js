@@ -166,9 +166,6 @@ async function checkOrders(sendTelegram) {
     });
 
 const list = res.data?.data?.list || [];
-
-
-      
 console.log('Orders received:', list.length);
 console.log('Last order:', lastOrder);
 if (!list.length) return;
