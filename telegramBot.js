@@ -1,639 +1,435 @@
+
 const axios = require("axios");
-const Stripe = require("stripe");
 
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY);
-const TelegramBot =
-require("node-telegram-bot-api");
+const API = "https://en.awoara.com.cn/mer/store/order/smart_order/lst";
+const DETAIL_API = "https://en.awoara.com.cn/mer/store/order/smart_order/detail";
 
-const {
-    getStatistics
-}=require("./statistics");
-const temperature = require("./temperature");
+const LIST_TIMEOUT = 30000;
+const DETAIL_TIMEOUT = 15000;
+const BATCH_SIZE = 8;
+const LIST_CACHE_TTL = 60 * 1000;
+const RETRY_DELAY_MS = 3000;
+const MAX_RETRIES = 2;
 
-const bot =
-new TelegramBot(
+let ordersCache = {
+    data: null,
+    updatedAt: null
+};
 
-process.env.TELEGRAM_BOT_TOKEN,
+const detailCache = new Map();
+const detailInFlight = new Map();
+let listInFlight = null;
 
-{
-    polling:true
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-);
+function isTemporaryError(error) {
+    const status = error.response?.status;
 
-// Ловим ошибки polling отдельно, чтобы видеть 409 и другие проблемы Telegram.
-bot.on("polling_error", (err) => {
-    console.error("TELEGRAM POLLING ERROR:", err.response?.body || err.message);
-});
+    return (
+        !status ||
+        status === 408 ||
+        status === 425 ||
+        status === 429 ||
+        status >= 500 ||
+        error.code === "ECONNABORTED" ||
+        error.code === "ETIMEDOUT"
+    );
+}
 
-// Безопасная загрузка статистики для всех команд.
-async function getStatisticsForCommand(chatId, start, end) {
-    try {
-        return await getStatistics(start, end);
-    } catch (err) {
-        console.error("STATISTICS COMMAND ERROR:", err.response?.data || err.message);
+async function requestWithRetry(request, label) {
+    let lastError;
+
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         try {
-            await bot.sendMessage(
-                chatId,
-                "⚠️ Не удалось получить статистику из AWOARA. Попробуй ещё раз через минуту. Подробная ошибка записана в Render Logs."
+            return await request();
+        } catch (error) {
+            lastError = error;
+
+            if (attempt >= MAX_RETRIES || !isTemporaryError(error)) {
+                break;
+            }
+
+            const wait = RETRY_DELAY_MS * (attempt + 1);
+
+            console.warn(
+                `${label}: retry ${attempt + 1}/${MAX_RETRIES} in ${wait}ms`,
+                error.response?.status || error.message
             );
-        } catch (sendErr) {
-            console.error("TELEGRAM ERROR SENDING STATISTICS WARNING:", sendErr.message);
+
+            await sleep(wait);
         }
-        return null;
+    }
+
+    throw lastError;
+}
+
+async function fetchOrders() {
+    if (!process.env.AWORA_TOKEN) {
+        throw new Error("AWORA_TOKEN не настроен в Render Environment");
+    }
+
+    const res = await axios.get(API, {
+        headers: {
+            "X-Token": process.env.AWORA_TOKEN,
+            Accept: "application/json"
+        },
+        timeout: LIST_TIMEOUT,
+        params: {
+            order_sn: "",
+            order_type: -1,
+            keywords: "",
+            membercard: "",
+            status: "",
+            date: "",
+            page: 1,
+            limit: 500,
+            type: 1,
+            username: "",
+            order_id: "",
+            activity_type: "",
+            location_id: "",
+            device_id: "",
+            pay_type: "",
+            open_type: "",
+            min: 0,
+            max: 0,
+            machine_type: "",
+            order_ch: "",
+            is_api: 0
+        }
+    });
+
+    const list = res.data?.data?.list;
+
+    if (!Array.isArray(list)) {
+        throw new Error("AWOARA: data.list отсутствует или не является массивом");
+    }
+
+    return list;
+}
+
+async function getOrders() {
+    const now = Date.now();
+
+    if (
+        Array.isArray(ordersCache.data) &&
+        ordersCache.updatedAt &&
+        now - ordersCache.updatedAt < LIST_CACHE_TTL
+    ) {
+        return {
+            list: ordersCache.data,
+            updatedAt: ordersCache.updatedAt,
+            stale: false
+        };
+    }
+
+    if (!listInFlight) {
+        listInFlight = requestWithRetry(
+            fetchOrders,
+            "AWOARA ORDER LIST"
+        )
+            .then(list => {
+                ordersCache = {
+                    data: list,
+                    updatedAt: Date.now()
+                };
+
+                return ordersCache;
+            })
+            .finally(() => {
+                listInFlight = null;
+            });
+    }
+
+    try {
+        const cache = await listInFlight;
+
+        return {
+            list: cache.data,
+            updatedAt: cache.updatedAt,
+            stale: false
+        };
+    } catch (error) {
+        if (Array.isArray(ordersCache.data) && ordersCache.updatedAt) {
+            console.error(
+                "AWOARA LIST FAILED; USING CACHED LIST:",
+                error.message
+            );
+
+            return {
+                list: ordersCache.data,
+                updatedAt: ordersCache.updatedAt,
+                stale: true
+            };
+        }
+
+        throw error;
     }
 }
 
-bot.setMyCommands([
-    { command: "vyruchka", description: "💶 Сегодня / Šodien" },
-    { command: "vchera", description: "📆 Вчера / Vakar" },
-    { command: "nedelya", description: "📈 Последние 7 дней / Pēdējās 7 dienas" },
-    { command: "mesyac", description: "🗓 Текущий месяц / Šis mēnesis" },
-    { command: "god", description: "📊 Текущий год / Šis gads" },
-    { command: "status", description: "📍 Состояние мойки / Mazgātavas statuss" },
-    { command: "temperatura", description: "🌡 Мониторинг температуры" },
-    { command: "help", description: "📋 Помощь / Palīdzība" },
-    { command: "gv", description: "📋 Все команды / Visas komandas" }
-])
-.then(() => {
-    console.log("✅ Telegram Menu настроено");
-})
-.catch(err => {
-    console.log("❌ Ошибка Telegram Menu:", err.message);
-});
+async function fetchDetail(orderSn) {
+    const res = await axios.get(DETAIL_API, {
+        headers: {
+            "X-Token": process.env.AWORA_TOKEN,
+            Accept: "application/json"
+        },
+        params: {
+            id: orderSn
+        },
+        timeout: DETAIL_TIMEOUT
+    });
 
-const keyboard = {
-  reply_markup: {
-    resize_keyboard: true,
-    one_time_keyboard: false,
-    keyboard: [
-      [
-        { text: "/vyruchka" },
-        { text: "/vchera" }
-      ],
-      [
-        { text: "/nedelya" },
-        { text: "/mesyac" }
-      ],
-      [
-        { text: "/god" },
-        { text: "/status" }
-      ],
-      [
-        { text: "/temperatura" }
-      ],
-      [
-        { text: "/help" },
-        { text: "/gv" }
-      ]
-    ]
-  }
-};
-function todayRange() {
-
-    const start = new Date();
-    start.setHours(0,0,0,0);
-
-    const end = new Date();
-    end.setHours(23,59,59,999);
-
-    return { start, end };
-
+    return res.data?.data || null;
 }
-bot.onText(/\/start/, (msg) => {
 
-    bot.sendMessage(
-        msg.chat.id,
+async function getDetail(orderSn) {
+    const cached = detailCache.get(orderSn);
 
-`🚿 ALB CARWASH
+    if (cached) {
+        return {
+            data: cached.data,
+            stale: false,
+            updatedAt: cached.updatedAt
+        };
+    }
 
-Добро пожаловать!
-Laipni lūdzam!
+    if (!detailInFlight.has(orderSn)) {
+        const promise = requestWithRetry(
+            () => fetchDetail(orderSn),
+            `AWOARA DETAIL ${orderSn}`
+        )
+            .then(data => {
+                if (data) {
+                    detailCache.set(orderSn, {
+                        data,
+                        updatedAt: Date.now()
+                    });
 
-📋 Доступные команды / Pieejamās komandas
+                    if (detailCache.size > 2000) {
+                        const oldestKey = detailCache.keys().next().value;
+                        detailCache.delete(oldestKey);
+                    }
+                }
 
-💶 /vyruchka — Сегодня / Šodien
-📆 /vchera — Вчера / Vakar
-📈 /nedelya — Последние 7 дней / Pēdējās 7 dienas
-🗓 /mesyac — Текущий месяц / Šis mēnesis
-📊 /god — Текущий год / Šis gads
-📍 /status — Состояние мойки / Mazgātavas statuss
-📋 /help — Помощь / Palīdzība
-🌡 /temperatura — Мониторинг температуры
-📋 /gv — Все команды / Visas komandas`,
+                return data;
+            })
+            .finally(() => {
+                detailInFlight.delete(orderSn);
+            });
 
-        keyboard
+        detailInFlight.set(orderSn, promise);
+    }
 
+    try {
+        const data = await detailInFlight.get(orderSn);
+
+        return {
+            data,
+            stale: false,
+            updatedAt: Date.now()
+        };
+    } catch (error) {
+        if (cached?.data) {
+            console.error(
+                `AWOARA DETAIL FAILED; USING CACHE ${orderSn}:`,
+                error.message
+            );
+
+            return {
+                data: cached.data,
+                stale: true,
+                updatedAt: cached.updatedAt
+            };
+        }
+
+        throw error;
+    }
+}
+
+function parseOrderDate(order) {
+    if (!order?.create_time) return null;
+
+    const date = new Date(
+        String(order.create_time).replace(" ", "T")
     );
 
-});
-bot.onText(/\/help/, (msg) => {
+    if (Number.isNaN(date.getTime())) return null;
 
-bot.sendMessage(msg.chat.id,
+    // Сохраняем прежнюю коррекцию времени +6 часов.
+    date.setHours(date.getHours() + 6);
 
-`📋 ALB CARWASH
-
-💶 /vyruchka
-Сегодня / Šodien
-
-📆 /vchera
-Вчера / Vakar
-
-📈 /nedelya
-Последние 7 дней / Pēdējās 7 dienas
-
-🗓 /mesyac
-Текущий месяц / Šis mēnesis
-
-📊 /god
-Текущий год / Šis gads
-
-📍 /status
-Состояние автомойки / Mazgātavas statuss
-
-🌡 /temperatura
-Мониторинг температуры
-
-📋 /gv
-Все команды / Visas komandas`
-
-);
-
-});
-bot.onText(/\/gv/, (msg) => {
-
-bot.sendMessage(msg.chat.id,
-
-`🚿 ALB CARWASH
-
-📋 Все команды / Visas komandas
-
-💶 /vyruchka — Сегодня / Šodien
-
-📆 /vchera — Вчера / Vakar
-
-📈 /nedelya — Последние 7 дней / Pēdējās 7 dienas
-
-🗓 /mesyac — Текущий месяц / Šis mēnesis
-
-📊 /god — Текущий год / Šis gads
-
-📍 /status — Состояние мойки / Mazgātavas statuss
-
-🌡 /temperatura — Мониторинг температуры
-
-📋 /help — Помощь / Palīdzība`
-
-);
-
-});
-bot.onText(/\/vyruchka/,async msg=>{
-
-const { start, end } = todayRange();
-
-const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
-
-bot.sendMessage(
-
-msg.chat.id,
-
-`📊 ALB CARWASH
-
-💶 Общая выручка:
-${s.total.toFixed(2)} €
-
-👤 Кредиты:
-${s.card.toFixed(2)} €
-
-🪙 Монеты:
-${s.coin.toFixed(2)} €
-
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
-
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
-
-🧾 Чеков:
-${s.count}
-
-💳 Средний чек:
-${s.average.toFixed(2)} €
-
-🆔 Первый Order:
-${s.firstOrder}
-
-🆔 Последний Order:
-${s.lastOrder}`
-
-
-);
-
-});
-bot.onText(/\/vchera/, async (msg) => {
-
-    const start = new Date();
-    start.setDate(start.getDate() - 1);
-    start.setHours(0,0,0,0);
-
-    const end = new Date();
-    end.setDate(end.getDate() - 1);
-    end.setHours(23,59,59,999);
-
-    const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
-
-    bot.sendMessage(msg.chat.id,
-
-`📊 ALB CARWASH
-📅 Вчера
-💶 Общая выручка:
-${s.total.toFixed(2)} €
-
-👤 Кредиты:
-${s.card.toFixed(2)} €
-
-🪙 Монеты:
-${s.coin.toFixed(2)} €
-
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
-
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
-
-🧾 Чеков:
-${s.count}
-
-💳 Средний чек:
-${s.average.toFixed(2)} €
-
-📈 Выручка / час:
-${s.revenuePerHour.toFixed(2)} €
-
-🚗 Машин / час:
-${s.carsPerHour.toFixed(2)}
-
-🆔 Первый Order:
-${s.firstOrder}
-🆔 Последний Order:
-${s.lastOrder}`);
-
-});
-bot.onText(/\/nedelya/, async (msg) => {
-
-    const end = new Date();
-    end.setHours(23,59,59,999);
-
-    const start = new Date();
-    start.setDate(start.getDate() - 6);
-    start.setHours(0,0,0,0);
-
-    const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
-
-    bot.sendMessage(msg.chat.id,
-
-`📊 ALB CARWASH
-📅 Последние 7 дней
-
-💶 Общая выручка:
-${s.total.toFixed(2)} €
-
-👤 Кредиты:
-${s.card.toFixed(2)} €
-
-🪙 Монеты:
-${s.coin.toFixed(2)} €
-
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
-
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
-
-🧾 Чеков:
-${s.count}
-
-💳 Средний чек:
-${s.average.toFixed(2)} €
-
-📈 Выручка / день:
-${(s.total / 7).toFixed(2)} €
-
-🚗 Машин / день:
-${(s.count / 7).toFixed(1)}
-
-🆔 Первый Order:
-${s.firstOrder}
-🆔 Последний Order:
-${s.lastOrder}`);
-
-});
-bot.onText(/\/mesyac/, async (msg) => {
-
-    const start = new Date();
-    start.setDate(1);
-    start.setHours(0,0,0,0);
-
-    const end = new Date();
-    end.setHours(23,59,59,999);
-
-    const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
-
-    bot.sendMessage(msg.chat.id,
-
-`📊 ALB CARWASH
-
-🗓 Текущий месяц
-
-💶 Общая выручка:
-${s.total.toFixed(2)} €
-
-👤 Кредиты:
-${s.card.toFixed(2)} €
-
-🪙 Монеты:
-${s.coin.toFixed(2)} €
-
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
-
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
-
-🧾 Чеков:
-${s.count}
-
-💳 Средний чек:
-${s.average.toFixed(2)} €
-
-📈 Выручка / день:
-${(s.total / 7).toFixed(2)} €
-🚗 Машин / день:
-${(s.count / 7).toFixed(1)}
-
-🆔 Первый Order:
-${s.firstOrder}
-
-🆔 Последний Order:
-${s.lastOrder}`);
-
-});
-bot.onText(/\/god/, async (msg) => {
-
-    const start = new Date();
-    start.setMonth(0);
-    start.setDate(1);
-    start.setHours(0,0,0,0);
-
-    const end = new Date();
-    end.setHours(23,59,59,999);
-
-    const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
-
-    bot.sendMessage(msg.chat.id,
-
-`📊 ALB CARWASH
-
-📅 Текущий год
-
-💶 Общая выручка:
-${s.total.toFixed(2)} €
-
-👤 Кредиты:
-${s.card.toFixed(2)} €
-
-🪙 Монеты:
-${s.coin.toFixed(2)} €
-
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
-
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
-
-🧾 Чеков:
-${s.count}
-
-💳 Средний чек:
-${s.average.toFixed(2)} €
-
-🆔 Первый Order:
-${s.firstOrder}
-
-🆔 Последний Order:
-${s.lastOrder}`);
-    });
-const fs = require("fs");
-const path = require("path");
-
-const USERS_FILE = path.join(__dirname, "data", "users.json");
-
-function getUsersCount() {
-    try {
-        const users = JSON.parse(fs.readFileSync(USERS_FILE, "utf8"));
-        return Object.keys(users).length;
-    } catch {
-        return 0;
-    }
-}
-async function getSystemStatus() {
-
-    let awoara = "❌ Offline";
-    let stripeStatus = "❌ Offline";
-
-    // Проверка AWOARA
-    try {
-
-        const start = Date.now();
-
-        await axios.get(
-            "https://en.awoara.com.cn/mer/store/order/smart_order/lst",
-            {
-                headers: {
-                    "X-Token": process.env.AWORA_TOKEN
-                },
-                params: {
-                    page: 1,
-                    limit: 1,
-                    type: 1
-                },
-                timeout: 15000
-            }
-        );
-
-        awoara = `✅ Online (${Date.now() - start} ms)`;
-
-} catch (e) {
-
-    console.log("AWOARA STATUS ERROR:", e.message);
-
+    return date;
 }
 
-    // Проверка Stripe
-    try {
+function getOrderAmount(order, info) {
+    let amount = 0;
 
-        await stripe.balance.retrieve();
-
-        stripeStatus = "✅ Online";
-
-    } catch (e) {
-
-        console.log("STRIPE ERROR:", e.message);
-
+    // VIP-карта: сохраняем прежнюю формулу.
+    if (
+        Number(info?.card_type) === 2 &&
+        Number(info?.amount_receivable) > 0
+    ) {
+        amount = Number(info.amount_receivable) / 100;
+    } else {
+        amount = Number(info?.amount_received || 0) / 100;
     }
 
-    return {
-        awoara,
-        stripeStatus
-    };
+    // Если детализация отсутствует, используем сумму из списка.
+    if (!info) {
+        amount = Number(order?.amount_received || 0) / 100;
+    }
 
+    // Сохраняем прежний расчёт для оплаты монетами.
+    if (order?.pay_type === "coin") {
+        amount = amount / 2;
+    }
+
+    return amount;
 }
-bot.onText(/\/status/, async (msg) => {
 
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
+async function getStatistics(startDate, endDate) {
+    console.log("========== STATISTICS START ==========");
 
-    const end = new Date();
+    const ordersResult = await getOrders();
+    const orders = ordersResult.list;
+
+    console.log("STATISTICS ORDERS RECEIVED:", orders.length);
+
+    const start = new Date(startDate);
+    const end = new Date(endDate);
+
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+        throw new Error("Неверный формат даты статистики");
+    }
+
+    // Включаем весь последний день периода.
     end.setHours(23, 59, 59, 999);
 
-    const s = await getStatisticsForCommand(msg.chat.id, start, end);
-    if (!s) return;
+    const filteredOrders = orders.filter(order => {
+        const date = parseOrderDate(order);
 
-    const users = getUsersCount();
-    const system = await getSystemStatus();
-    bot.sendMessage(msg.chat.id,
+        return date && date >= start && date <= end;
+    });
 
-`🚿 ALB CARWASH
+    console.log(
+        "STATISTICS ORDERS IN PERIOD:",
+        filteredOrders.length
+    );
 
-🟢 Система / Sistēma
+    let total = 0;
+    let cash = 0;
+    let card = 0;
+    let usersTotal = 0;
+    let detailFallbackCount = 0;
+    let detailsStale = false;
 
-🖥 Сервер:
-✅ Online
+    const sortedOrders = [...filteredOrders].reverse();
 
-🤖 Telegram:
-✅ Online
+    for (
+        let i = 0;
+        i < sortedOrders.length;
+        i += BATCH_SIZE
+    ) {
+        const batch = sortedOrders.slice(i, i + BATCH_SIZE);
 
-📡 AWOARA API:
-${system.awoara}
-💳 Stripe:
-${system.stripeStatus}
+        const results = await Promise.all(
+            batch.map(async order => {
+                const orderSn = order.order_sn;
 
-📅 Сегодня / Šodien
+                try {
+                    const detailResult = await getDetail(orderSn);
 
-💶 Общая выручка:
-${s.total.toFixed(2)} €
+                    if (detailResult.stale) {
+                        detailsStale = true;
+                    }
 
-👤 Кредиты:
-${s.card.toFixed(2)} €
+                    if (!detailResult.data) {
+                        detailFallbackCount++;
 
-🪙 Монеты:
-${s.coin.toFixed(2)} €
+                        return {
+                            order,
+                            amount: getOrderAmount(order, null)
+                        };
+                    }
 
-👥 Пользователи:
-${s.usersTotal.toFixed(2)} €
+                    return {
+                        order,
+                        amount: getOrderAmount(
+                            order,
+                            detailResult.data
+                        )
+                    };
+                } catch (error) {
+                    console.error(
+                        "DETAIL ERROR:",
+                        orderSn,
+                        error.message
+                    );
 
-👑 VIP карты:
-${s.vipTotal.toFixed(2)} €
+                    detailFallbackCount++;
 
-🧾 Чеков:
-${s.count}
+                    return {
+                        order,
+                        amount: getOrderAmount(order, null)
+                    };
+                }
+            })
+        );
 
-💳 Средний чек:
-${s.average.toFixed(2)} €
+        for (const result of results) {
+            const amount = result.amount;
+            const payType = result.order.pay_type;
 
-👥 Пользователей:
-${users}
+            total += amount;
 
-🆔 Первый Order:
-${s.firstOrder}
+            if (payType === "credit") {
+                card += amount;
+                usersTotal++;
+            } else {
+                cash += amount;
+            }
+        }
 
-🆔 Последний Order:
-${s.lastOrder}
-
-🕒 Последнее обновление:
-${new Date().toLocaleString("lv-LV")}`);
-
-});
-
-
-
-// ---------- TEMPERATURE MONITORING ----------
-temperature.start(bot);
-
-bot.onText(/^\/temperatura(?:@\w+)?$/, async (msg) => {
-  const opts = {
-    reply_markup: {
-      inline_keyboard: [
-        [{ text: "🌡 Текущая температура", callback_data: "temp:status" }],
-        [{ text: "📊 Сегодня", callback_data: "temp:day" }, { text: "📈 7 дней", callback_data: "temp:week" }],
-        [{ text: "🗓 30 дней", callback_data: "temp:month" }, { text: "🏆 Рекорды", callback_data: "temp:records" }],
-        [{ text: "⚙️ Как настроить пределы", callback_data: "temp:help" }]
-      ]
+        console.log(
+            "STATISTICS DETAILS PROCESSED:",
+            Math.min(i + BATCH_SIZE, sortedOrders.length),
+            "/",
+            sortedOrders.length
+        );
     }
-  };
-  await bot.sendMessage(msg.chat.id, temperature.getStatusText(), opts);
-});
 
-bot.onText(/^\/tempmin(?:@\w+)?\s+([A-Za-z0-9_-]+)\s+(-?\d+(?:[.,]\d+)?)$/i, async (msg, match) => {
-  try {
-    const sensor = match[1];
-    const value = Number(match[2].replace(",", "."));
-    const cfg = temperature.setLimit(sensor, "min", value);
-    await bot.sendMessage(msg.chat.id, `✅ Минимум для ${cfg.name}: ${cfg.min} °C\nМаксимум: ${cfg.max} °C`);
-  } catch (e) { await bot.sendMessage(msg.chat.id, `❌ ${e.message}`); }
-});
+    const isStale = ordersResult.stale || detailsStale;
 
-bot.onText(/^\/tempmax(?:@\w+)?\s+([A-Za-z0-9_-]+)\s+(-?\d+(?:[.,]\d+)?)$/i, async (msg, match) => {
-  try {
-    const sensor = match[1];
-    const value = Number(match[2].replace(",", "."));
-    const cfg = temperature.setLimit(sensor, "max", value);
-    await bot.sendMessage(msg.chat.id, `✅ Максимум для ${cfg.name}: ${cfg.max} °C\nМинимум: ${cfg.min} °C`);
-  } catch (e) { await bot.sendMessage(msg.chat.id, `❌ ${e.message}`); }
-});
+    const result = {
+        total,
+        cash,
+        card,
+        usersTotal,
+        ordersCount: filteredOrders.length,
 
-bot.onText(/^\/tempname(?:@\w+)?\s+([A-Za-z0-9_-]+)\s+(.+)$/i, async (msg, match) => {
-  try {
-    const fs = require("fs");
-    const path = require("path");
-    const file = path.join(__dirname, "data", "temperature", "settings.json");
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!data.sensors[match[1]]) throw new Error("Сначала дождитесь первого показания этого датчика.");
-    data.sensors[match[1]].name = match[2].trim().slice(0, 40);
-    fs.writeFileSync(file, JSON.stringify(data, null, 2));
-    await bot.sendMessage(msg.chat.id, `✅ Название датчика изменено: ${data.sensors[match[1]].name}`);
-  } catch (e) { await bot.sendMessage(msg.chat.id, `❌ ${e.message}`); }
-});
+        isStale,
+        dataUpdatedAt: ordersResult.updatedAt,
+        detailFallbackCount,
 
-bot.on("callback_query", async (query) => {
-  if (!query.data || !query.data.startsWith("temp:")) return;
-  const action = query.data.split(":")[1];
-  let text;
-  if (action === "status") text = temperature.getStatusText();
-  else if (action === "day" || action === "week" || action === "month")
-    text = temperature.getHistoryText(action);
-  else if (action === "records") text = temperature.getAllTimeRecordsText();
-  else text = `⚙️ НАСТРОЙКА ДАТЧИКОВ
+        dataWarning: (
+            isStale || detailFallbackCount > 0
+        )
+    };
 
-Установить нижний предел:
-/tempmin sensor1 5
+    console.log("========== STATISTICS COMPLETE ==========");
+    console.log("TOTAL:", total);
+    console.log("CASH:", cash);
+    console.log("CARD:", card);
+    console.log("USERS:", usersTotal);
+    console.log("ORDERS:", filteredOrders.length);
+    console.log("STALE DATA:", isStale);
+    console.log("DETAIL FALLBACKS:", detailFallbackCount);
 
-Установить верхний предел:
-/tempmax sensor1 35
+    return result;
+}
 
-Для второго датчика используйте sensor2.
-
-Переименовать датчик:
-/tempname sensor1 Тёплый пол
-
-Пределы можно менять прямо из Telegram — ESP32 перепрошивать не нужно.`;
-  await bot.answerCallbackQuery(query.id);
-  await bot.sendMessage(query.message.chat.id, text);
-});
-
-module.exports=bot;
+module.exports = {
+    getStatistics
+};
