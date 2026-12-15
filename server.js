@@ -107,41 +107,6 @@ ${event.type}
   }
 );
 app.use(express.json());
-
-app.use(express.json());
-
-// ---------- TEMPERATURE API (ESP32) ----------
-const temperature = require("./temperature");
-
-function requireTemperatureDevice(req, res, next) {
-  const expected = process.env.TEMP_API_TOKEN;
-  const received = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  if (!expected || received !== expected) {
-    return res.status(401).json({ ok: false, error: "Invalid device token" });
-  }
-  next();
-}
-
-app.post("/api/temperature/readings", requireTemperatureDevice, async (req, res) => {
-  try {
-    const result = await temperature.processReadings(req.body || {});
-    res.json(result);
-  } catch (e) {
-    console.error("Temperature API:", e.message);
-    res.status(400).json({ ok: false, error: e.message });
-  }
-});
-
-app.get("/api/temperature/config", requireTemperatureDevice, (req, res) => {
-  try {
-    const file = path.join(__dirname, "data", "temperature", "settings.json");
-    const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
-    res.json({ ok: true, sensors: cfg.sensors || {} });
-  } catch (e) {
-    res.status(500).json({ ok: false, error: e.message });
-  }
-});
-
 const USERS_FILE = path.join(__dirname, "data", "users.json");
 
 app.use(express.static(path.join(__dirname, "public")));
@@ -485,28 +450,16 @@ if (hour >= 23 || hour < 8) {
 }
   console.log("SEND TELEGRAM");
   try {
-    if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) {
-      throw new Error("TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не настроен");
-    }
-
-    const response = await axios.post(
+    await axios.post(
       `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
       {
         chat_id: process.env.TELEGRAM_CHAT_ID,
         text,
-      },
-      { timeout: 60000 }
+      }
     );
-
-    if (response.data?.ok !== true) {
-      throw new Error(response.data?.description || "Telegram не подтвердил отправку");
-    }
-
-    console.log("Telegram OK:", response.data.result?.message_id);
-    return true;
+    console.log("Telegram OK");
   } catch (err) {
     console.error("Telegram ERROR:", err.response?.data || err.message);
-    throw err;
   }
 }
 const REPORT_FILE = path.join(__dirname, "data", "nightReport.json");
@@ -605,20 +558,15 @@ report += `
 
 try {
 
-    const response = await axios.post(
+    await axios.post(
         `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
         {
             chat_id: process.env.TELEGRAM_CHAT_ID,
             text: report
-        },
-        { timeout: 15000 }
+        }
     );
 
-    if (response.data?.ok !== true) {
-        throw new Error(response.data?.description || "Telegram не подтвердил ночной отчёт");
-    }
-
-    // Очищаем очередь только после подтверждённой отправки
+    // Очищаем очередь
     fs.writeFileSync(NIGHT_FILE, "[]");
 
     // Запоминаем дату отправки
@@ -651,7 +599,7 @@ setInterval(async () => {
   } finally {
     checkingOrders = false;
   }
-}, 30000);
+}, 10000);
 
 
 // ---------- DAILY REPORT ----------
@@ -665,10 +613,7 @@ if (!fs.existsSync(DAILY_REPORT_FILE)) {
     );
 }
 
-let dailyReportRunning = false;
-
 setInterval(async () => {
-    if (dailyReportRunning) return;
 
     const parts = new Intl.DateTimeFormat("en-GB", {
         timeZone: "Europe/Riga",
@@ -702,10 +647,6 @@ if (hour !== 8 || minute < 5 || minute > 9)
 
     if (lastDate === today)
         return;
-
-    dailyReportRunning = true;
-
-    try {
 
 // Текущее время Риги
 const rigaNow = new Date(
@@ -765,14 +706,7 @@ start.setDate(start.getDate() - 1);
 
     console.log("✅ Daily report sent");
 
-    } catch (err) {
-        console.error("DAILY REPORT ERROR:", err.response?.data || err.message);
-        // Дату не записываем: следующий цикл сможет повторить отправку.
-    } finally {
-        dailyReportRunning = false;
-    }
-
-}, 120000);
+}, 30000);
 
 // ---------- Basic ----------
 app.get("/", (_, res) => res.send("Bot is running"));
