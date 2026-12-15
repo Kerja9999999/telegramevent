@@ -5,12 +5,18 @@ const API =
 
 async function getOrders() {
 
+    if (!process.env.AWORA_TOKEN) {
+        throw new Error("AWORA_TOKEN не настроен в Render Environment");
+    }
+
     const res = await axios.get(API, {
 
         headers: {
             "X-Token": process.env.AWORA_TOKEN,
             Accept: "application/json"
         },
+
+        timeout: 15000,
 
         params: {
             order_sn:"",
@@ -38,7 +44,15 @@ async function getOrders() {
 
     });
 
-    return res.data.data.list || [];
+    const list = res.data?.data?.list;
+
+    if (!Array.isArray(list)) {
+        throw new Error(
+            "AWOARA вернул неожиданный ответ: data.list отсутствует или не является массивом"
+        );
+    }
+
+    return list;
 
 }
 
@@ -53,7 +67,8 @@ async function getDetail(orderSn) {
             },
             params: {
                 id: orderSn
-            }
+            },
+            timeout: 15000
         }
     );
 
