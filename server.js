@@ -495,7 +495,7 @@ if (hour >= 23 || hour < 8) {
         chat_id: process.env.TELEGRAM_CHAT_ID,
         text,
       },
-      { timeout: 15000 }
+      { timeout: 60000 }
     );
 
     if (response.data?.ok !== true) {
@@ -772,7 +772,7 @@ start.setDate(start.getDate() - 1);
         dailyReportRunning = false;
     }
 
-}, 30000);
+}, 120000);
 
 // ---------- Basic ----------
 app.get("/", (_, res) => res.send("Bot is running"));
