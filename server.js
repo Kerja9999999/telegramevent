@@ -485,16 +485,28 @@ if (hour >= 23 || hour < 8) {
 }
   console.log("SEND TELEGRAM");
   try {
-    await axios.post(
+    if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) {
+      throw new Error("TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не настроен");
+    }
+
+    const response = await axios.post(
       `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
       {
         chat_id: process.env.TELEGRAM_CHAT_ID,
         text,
-      }
+      },
+      { timeout: 15000 }
     );
-    console.log("Telegram OK");
+
+    if (response.data?.ok !== true) {
+      throw new Error(response.data?.description || "Telegram не подтвердил отправку");
+    }
+
+    console.log("Telegram OK:", response.data.result?.message_id);
+    return true;
   } catch (err) {
     console.error("Telegram ERROR:", err.response?.data || err.message);
+    throw err;
   }
 }
 const REPORT_FILE = path.join(__dirname, "data", "nightReport.json");
@@ -593,15 +605,20 @@ report += `
 
 try {
 
-    await axios.post(
+    const response = await axios.post(
         `https://api.telegram.org/bot${process.env.TELEGRAM_BOT_TOKEN}/sendMessage`,
         {
             chat_id: process.env.TELEGRAM_CHAT_ID,
             text: report
-        }
+        },
+        { timeout: 15000 }
     );
 
-    // Очищаем очередь
+    if (response.data?.ok !== true) {
+        throw new Error(response.data?.description || "Telegram не подтвердил ночной отчёт");
+    }
+
+    // Очищаем очередь только после подтверждённой отправки
     fs.writeFileSync(NIGHT_FILE, "[]");
 
     // Запоминаем дату отправки
@@ -648,7 +665,10 @@ if (!fs.existsSync(DAILY_REPORT_FILE)) {
     );
 }
 
+let dailyReportRunning = false;
+
 setInterval(async () => {
+    if (dailyReportRunning) return;
 
     const parts = new Intl.DateTimeFormat("en-GB", {
         timeZone: "Europe/Riga",
@@ -682,6 +702,10 @@ if (hour !== 8 || minute < 5 || minute > 9)
 
     if (lastDate === today)
         return;
+
+    dailyReportRunning = true;
+
+    try {
 
 // Текущее время Риги
 const rigaNow = new Date(
@@ -740,6 +764,13 @@ start.setDate(start.getDate() - 1);
     );
 
     console.log("✅ Daily report sent");
+
+    } catch (err) {
+        console.error("DAILY REPORT ERROR:", err.response?.data || err.message);
+        // Дату не записываем: следующий цикл сможет повторить отправку.
+    } finally {
+        dailyReportRunning = false;
+    }
 
 }, 30000);
 
