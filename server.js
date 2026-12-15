@@ -651,7 +651,7 @@ setInterval(async () => {
   } finally {
     checkingOrders = false;
   }
-}, 10000);
+}, 30000);
 
 
 // ---------- DAILY REPORT ----------
