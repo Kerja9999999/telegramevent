@@ -2,6 +2,7 @@ const axios = require("axios");
 const bot = require("./telegramBot");
 
 let offlineCount = 0;
+const OFFLINE_THRESHOLD = 3;
 let awoaraOnline = true;
 
 // Реальное время Латвии
@@ -29,7 +30,7 @@ async function checkAwoara() {
                     limit: 1,
                     type: 1
                 },
-                timeout: 5000
+                timeout: 15000
             }
         );
 
@@ -68,8 +69,9 @@ async function checkAwoara() {
             e.message
         );
 
-        // Только после двух подряд неудачных проверок
-        if (offlineCount >= 2 && awoaraOnline) {
+        // OFFLINE только после трёх подряд неудачных проверок.
+        // Проверка запускается раз в минуту, поэтому одиночный тайм-аут не создаст тревогу.
+        if (offlineCount >= OFFLINE_THRESHOLD && awoaraOnline) {
 
             awoaraOnline = false;
 
@@ -82,7 +84,7 @@ async function checkAwoara() {
 
 🕒 ${latviaTime()}
 
-Автомойка не отвечает более 2 минут.`
+Три проверки подряд не получили ответ от AWOARA (примерно 3 минуты).`
             );
 
         }
