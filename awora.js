@@ -404,7 +404,7 @@ saveDeviceStatus(deviceStatus);
 
     console.log("Waiting 30 seconds before turning OFF...");
 
-    await new Promise(r => setTimeout(r, 90000));
+    await new Promise(r => setTimeout(r, 30000));
 
 const CURRENT_FILE = path.join(__dirname, "data", "currentProfile.json");
 
