@@ -21,6 +21,29 @@ process.env.TELEGRAM_BOT_TOKEN,
 
 );
 
+// Ловим ошибки polling отдельно, чтобы видеть 409 и другие проблемы Telegram.
+bot.on("polling_error", (err) => {
+    console.error("TELEGRAM POLLING ERROR:", err.response?.body || err.message);
+});
+
+// Безопасная загрузка статистики для всех команд.
+async function getStatisticsForCommand(chatId, start, end) {
+    try {
+        return await getStatistics(start, end);
+    } catch (err) {
+        console.error("STATISTICS COMMAND ERROR:", err.response?.data || err.message);
+        try {
+            await bot.sendMessage(
+                chatId,
+                "⚠️ Не удалось получить статистику из AWOARA. Попробуй ещё раз через минуту. Подробная ошибка записана в Render Logs."
+            );
+        } catch (sendErr) {
+            console.error("TELEGRAM ERROR SENDING STATISTICS WARNING:", sendErr.message);
+        }
+        return null;
+    }
+}
+
 bot.setMyCommands([
     { command: "vyruchka", description: "💶 Сегодня / Šodien" },
     { command: "vchera", description: "📆 Вчера / Vakar" },
@@ -168,7 +191,8 @@ bot.onText(/\/vyruchka/,async msg=>{
 
 const { start, end } = todayRange();
 
-const s = await getStatistics(start, end);
+const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
 bot.sendMessage(
 
@@ -217,7 +241,8 @@ bot.onText(/\/vchera/, async (msg) => {
     end.setDate(end.getDate() - 1);
     end.setHours(23,59,59,999);
 
-    const s = await getStatistics(start, end);
+    const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
     bot.sendMessage(msg.chat.id,
 
@@ -265,7 +290,8 @@ bot.onText(/\/nedelya/, async (msg) => {
     start.setDate(start.getDate() - 6);
     start.setHours(0,0,0,0);
 
-    const s = await getStatistics(start, end);
+    const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
     bot.sendMessage(msg.chat.id,
 
@@ -314,7 +340,8 @@ bot.onText(/\/mesyac/, async (msg) => {
     const end = new Date();
     end.setHours(23,59,59,999);
 
-    const s = await getStatistics(start, end);
+    const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
     bot.sendMessage(msg.chat.id,
 
@@ -365,7 +392,8 @@ bot.onText(/\/god/, async (msg) => {
     const end = new Date();
     end.setHours(23,59,59,999);
 
-    const s = await getStatistics(start, end);
+    const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
     bot.sendMessage(msg.chat.id,
 
@@ -434,7 +462,7 @@ async function getSystemStatus() {
                     limit: 1,
                     type: 1
                 },
-                timeout: 5000
+                timeout: 15000
             }
         );
 
@@ -442,7 +470,7 @@ async function getSystemStatus() {
 
 } catch (e) {
 
-    console.log("STRIPE ERROR:", e.message);
+    console.log("AWOARA STATUS ERROR:", e.message);
 
 }
 
@@ -473,7 +501,8 @@ bot.onText(/\/status/, async (msg) => {
     const end = new Date();
     end.setHours(23, 59, 59, 999);
 
-    const s = await getStatistics(start, end);
+    const s = await getStatisticsForCommand(msg.chat.id, start, end);
+    if (!s) return;
 
     const users = getUsersCount();
     const system = await getSystemStatus();
